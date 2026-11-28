@@ -1,4 +1,4 @@
-import os, json, re
+import os, re
 from urllib.parse import quote
 from datetime import date, datetime
 from typing import Optional
@@ -105,7 +105,7 @@ def bootstrap(db:Session=Depends(db_session)):
     items=db.query(MaintenanceItem).order_by(MaintenanceItem.id).all()
     records=db.query(ServiceRecord).order_by(ServiceRecord.service_date.desc(),ServiceRecord.id.desc()).all()
     return {"vehicles":[vehicle_out(v) for v in vehicles],"items":[item_out(x) for x in items],"records":[record_out(r) for r in records],
-            "features":{"ai_enabled":bool(os.getenv("OPENAI_API_KEY")),"vin_lookup":True,"vehicle_catalog":True}}
+            "features":{"free_planner":True,"vin_lookup":True,"vehicle_catalog":True}}
 
 @app.get("/api/vehicle-catalog/makes")
 async def vehicle_makes():
@@ -231,30 +231,53 @@ def import_data(data:dict,db:Session=Depends(db_session)):
     for r in data.get("records",[]): db.add(ServiceRecord(vehicle_id=ids[r["vehicle_id"]],maintenance_item_id=item_ids.get(r.get("maintenance_item_id")),item_name=r["item_name"],service_date=date.fromisoformat(r["service_date"]),mileage=r.get("mileage"),cost=r.get("cost",0),performed_by=r.get("performed_by","DIY"),notes=r.get("notes")))
     db.commit();return {"ok":True}
 
-@app.post("/api/ai/maintenance-plan")
-def ai_maintenance_plan(data:dict):
-    api_key=os.getenv("OPENAI_API_KEY")
-    if not api_key: raise HTTPException(503,"AI features are not configured. Add OPENAI_API_KEY in Railway Variables.")
-    from openai import OpenAI
+@app.post("/api/maintenance-plan")
+def maintenance_plan(data:dict):
+    """Return an editable, no-API-cost starter checklist.
+
+    These are general planning prompts, not manufacturer-specific service intervals.
+    Vehicle-specific intervals and specifications must be checked in the owner's manual.
+    """
     vehicle=data.get("vehicle") or {}
-    required=("year","make","model")
-    if not all(vehicle.get(k) for k in required): raise HTTPException(400,"Select a vehicle with year, make and model first.")
-    mileage=vehicle.get("mileage")
-    last_history=data.get("history") or []
-    prompt=f'''Create a careful maintenance plan for this exact vehicle. Vehicle: {json.dumps(vehicle)}. Current odometer miles: {mileage if mileage is not None else "unknown"}. User-provided service history: {json.dumps(last_history)}. Driving conditions: {clean_str(data.get("driving_conditions") or "Normal mixed driving",300)}.\n\nResearch the manufacturer's maintenance schedule and reliable parts/fluid references using web search. Prefer official OEM owner manuals/maintenance schedules and manufacturer technical documents. Do not invent exact intervals, capacities, fluid specifications, OEM part numbers, torque specs, or citations. If a fact cannot be verified for this exact year/make/model/engine/trim, set it to null or say "verify in owner's manual". Never infer that a service was never done merely because history is missing; label the baseline as unknown and recommend verifying records/inspection. Distinguish normal vs severe service when relevant. For each recommended task include name, category, interval_miles (integer or null), interval_months (integer or null), due_mileage (integer or null), due_date (YYYY-MM-DD or null), priority (overdue/due_soon/upcoming/verify), confidence (high/medium/low), rationale, parts_and_fluids (array of strings), tools (array), difficulty (easy/moderate/advanced/professional), estimated_time, diy_steps (array of strings), safety_notes, source_urls (array of actual URLs found in research). Also include general_notes and disclaimer. Return ONLY valid JSON with keys tasks, general_notes, disclaimer. Do not provide a made-up source URL. Do not state a task is overdue unless its due basis is known.'''
-    try:
-        client=OpenAI(api_key=api_key)
-        response=client.responses.create(model=os.getenv("OPENAI_MODEL","gpt-4.1-mini"),tools=[{"type":"web_search"}],input=prompt)
-        raw=response.output_text or ""
-        match=re.search(r"\{.*\}",raw,re.S)
-        if not match: raise ValueError("Model did not return a JSON plan")
-        plan=json.loads(match.group(0))
-        if not isinstance(plan.get("tasks"),list): raise ValueError("Plan is missing a tasks list")
-        for task in plan["tasks"]:
-            task.setdefault("confidence","low");task.setdefault("source_urls",[]);task.setdefault("parts_and_fluids",[]);task.setdefault("tools",[]);task.setdefault("diy_steps",[])
-        return {"plan":plan,"model":os.getenv("OPENAI_MODEL","gpt-4.1-mini"),"research_enabled":True}
-    except HTTPException: raise
-    except Exception as e: raise HTTPException(502,f"AI plan generation failed: {str(e)[:300]}")
+    if not all(vehicle.get(k) for k in ("year","make","model")):
+        raise HTTPException(400,"Select a vehicle with year, make and model first.")
+    powertrain=(vehicle.get("powertrain") or "").lower()
+    is_ev="electric" in powertrain and "hybrid" not in powertrain
+    tasks=[]
+    def add(name,category,interval_miles=None,interval_months=None,parts=None,tools=None,difficulty="Easy",time="15–30 minutes",steps=None,safety=None,rationale=None):
+        tasks.append({"name":name,"category":category,"interval_miles":interval_miles,"interval_months":interval_months,
+            "due_mileage":None,"due_date":None,"priority":"verify","confidence":"general guidance",
+            "rationale":rationale or "Use this as a planning reminder only. Confirm the exact interval for this vehicle in its owner's manual.",
+            "parts_and_fluids":parts or ["Check the owner's manual for the exact approved part or specification."],
+            "tools":tools or ["Vehicle owner's manual","Flashlight","Basic hand tools as applicable"],
+            "difficulty":difficulty,"estimated_time":time,"diy_steps":steps or ["Confirm the procedure and specifications in the vehicle owner's manual.","If unsure, have a qualified technician perform the inspection or service."],
+            "safety_notes":safety or "Park on level ground, secure the vehicle, allow hot components to cool, and use proper lifting/support equipment. Never work under a vehicle supported only by a jack.","source_urls":[]})
+    add("Tire pressure and condition check","Tires",None,1,["Tire pressure gauge"],["Tire pressure gauge","Tread depth gauge"],"Easy","5–10 minutes",
+        ["Check all tires when cold.","Inflate to the pressure on the driver's door-jamb placard, not the tire sidewall maximum.","Inspect tread, sidewalls, and for embedded objects."],"Do not drive on a visibly damaged or severely underinflated tire.","A monthly visual and pressure check is a useful general habit; follow the placard and tire-maker guidance.")
+    add("Tire rotation","Tires",6000,6,["Rotation pattern and tire size confirmed for this vehicle"],["Torque wrench","Correct sockets","Approved lifting/support equipment"],"Moderate","30–60 minutes",
+        ["Check the owner's manual for the correct rotation pattern and whether the tires are directional or staggered.","Rotate only if the tire and wheel setup permits it.","Tighten wheel fasteners to the vehicle's specified torque."],"Use correctly rated jack stands or a lift; never work under a vehicle supported only by a jack.","A 6,000-mile/6-month reminder is only a common planning prompt; the owner's manual and tire configuration take precedence.")
+    if not is_ev:
+        add("Engine oil and filter service","Oil & filters",5000,6,["Oil meeting the exact viscosity and OEM specification","Correct oil filter","Drain plug washer if specified"],["Oil filter wrench","Drain pan","Correct sockets","Torque wrench","Approved jack stands or ramps"],"Moderate","30–60 minutes",
+            ["Verify oil grade, capacity, filter, and service interval in the owner's manual.","Warm the engine only as directed, then shut it off and secure the vehicle.","Drain oil, replace filter and required seal, refill to specification, and check for leaks.","Verify level using the manufacturer's procedure and record date and odometer."],"Engine oil can be hot. Prevent spills and dispose of used oil and filters at an approved collection site.","The 5,000-mile/6-month reminder is a conservative planning placeholder, not an OEM interval. Some vehicles require different intervals or oil specifications.")
+        add("Engine air filter inspection","Engine",12000,12,["Exact replacement filter only if inspection indicates it is needed"],["Flashlight","Screwdriver or hand tools as required"],"Easy","10–20 minutes",
+            ["Locate the air-filter housing using the owner's manual.","Inspect for dirt, damage, moisture, or blockage.","Replace only with the correct part and reinstall the housing securely."],"Do not run the engine with the air-filter housing improperly assembled.")
+    add("Cabin air filter inspection","HVAC",15000,12,["Vehicle-specific cabin air filter if replacement is needed"],["Owner's manual","Basic hand tools as required"],"Easy","15–30 minutes",
+        ["Find the cabin filter access location in the owner's manual.","Note airflow direction before removing the old filter.","Install the correct replacement in the indicated direction.","Reassemble panels without damaging clips or wiring."],"Avoid disturbing airbag wiring or components near the filter access area.")
+    add("Brake system inspection","Brakes",None,12,["No parts unless inspection identifies a need; use OEM-approved components"],["Flashlight","Wheel removal tools and safe lifting equipment if needed"],"Professional recommended","30–60 minutes",
+        ["Check for warning lights, abnormal noises, vibration, pulling, or changes in pedal feel.","Have pad thickness, rotors, hoses, lines, and parking brake inspected.","Address leaks or braking changes immediately."],"Brakes are safety-critical. Do not disassemble or service them unless properly trained and equipped.")
+    add("Brake fluid condition check","Fluids",None,24,["Only fluid meeting the exact specification printed in the manual or reservoir cap"],["Brake fluid tester (appropriate type)","Protective gloves and eye protection"],"Professional recommended","15–30 minutes",
+        ["Check the owner's manual for the inspection and replacement interval.","Have fluid condition tested using an appropriate method.","Replace only using the specified fluid and correct bleeding procedure."],"Brake fluid damages paint and absorbs moisture. Incorrect fluid or bleeding can cause brake failure.","This is a reminder to verify condition and OEM replacement requirements, not a universal 24-month replacement instruction.")
+    add("Coolant system inspection","Cooling system",None,12,["Coolant type and mixture specified for the exact vehicle, if service is required"],["Flashlight","Coolant tester appropriate to the coolant type"],"Moderate","15–30 minutes",
+        ["With the engine fully cold, inspect the reservoir level and visible hoses for leaks or damage.","Check the owner's manual for coolant type and service interval.","Do not open a hot cooling system."],"Never remove a pressure cap when hot. Coolant is toxic; keep it away from children and animals.")
+    if not is_ev:
+        add("Transmission service interval review","Transmission",None,None,["Transmission fluid and filter only if specified for this exact transmission"],["Owner's manual","Professional service equipment may be required"],"Professional recommended","Varies",
+            ["Identify the exact transmission from the vehicle documentation.","Check the owner's manual for inspection, fluid, and service requirements.","Do not use a generic fluid or flush procedure."],"Incorrect fluid or service methods can damage the transmission.","Transmission service intervals and fluid specifications vary widely; no generic interval is assigned.")
+    else:
+        add("EV high-voltage system and battery inspection","EV system",None,12,["No owner-selected high-voltage parts or fluids; follow OEM service guidance"],["Owner's manual","Qualified EV technician"],"Professional only","Per manufacturer",
+            ["Review vehicle alerts and manufacturer-recommended inspection items.","Arrange inspection by a qualified EV technician when required."],"Do not open, probe, disconnect, or service high-voltage components or orange cables.")
+    add("12-volt battery and charging system check","Electrical",None,12,["Battery matching the vehicle's required type and specification if replacement is needed"],["Battery tester","Eye protection"],"Moderate","15–30 minutes",
+        ["Inspect for corrosion, swelling, damage, and secure mounting.","Test battery health and charging system when symptoms or age indicate.","Follow vehicle-specific battery registration or reset procedures if applicable."],"Batteries can release explosive gas and corrosive acid. Hybrid/EV high-voltage systems require qualified service.")
+    return {"plan":{"tasks":tasks,"general_notes":f"Starter checklist for {vehicle['year']} {vehicle['make']} {vehicle['model']}. This planner works without a paid API. It does not retrieve the exact OEM maintenance schedule. Add engine, trim, driving conditions, and service history for your own reference, then verify each interval, fluid, capacity, and part against the owner's manual or official manufacturer schedule. Missing service history means the baseline is unknown—not proof that service was never performed.","disclaimer":"General maintenance planning information only; not a manufacturer schedule or diagnosis. Intervals shown are editable reminders, not verified specifications. Follow the owner's manual and consult a qualified technician for safety-critical work."},"research_enabled":False,"source":"General starter checklist; no live OEM research performed."}
 
 app.mount("/static",StaticFiles(directory="app/static"),name="static")
 @app.get("/")
